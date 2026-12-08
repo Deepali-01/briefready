@@ -49,37 +49,55 @@ export function aiAvailable(): boolean {
   return !!process.env.GEMINI_API_KEY;
 }
 
+/** Models tried in order. Google limits older models for new projects, so newer ones come first. */
+export function modelList(): string[] {
+  const list = [process.env.GEMINI_MODEL, "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-flash-latest", "gemini-2.5-flash"];
+  return list.filter((m, i): m is string => !!m && list.indexOf(m) === i);
+}
+
 /** Calls Gemini with a strict JSON schema. Throws on any failure so the caller can fall back. */
 export async function analyzeWithAI(maskedText: string, timeoutMs = 20000): Promise<AiItem[]> {
-  const key = process.env.GEMINI_API_KEY;
+  const key = process.env.GEMINI_API_KEY?.trim();
   if (!key) throw new Error("No GEMINI_API_KEY");
-  const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-      signal: ctrl.signal,
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SYSTEM }] },
-        contents: [{ role: "user", parts: [{ text: `Client request:\n"""\n${maskedText}\n"""` }] }],
-        generationConfig: {
-          temperature: 0,
-          responseMimeType: "application/json",
-          responseSchema: SCHEMA,
-        },
-      }),
-    });
-    if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`);
-    const data = await res.json();
-    const text: string | undefined = data?.candidates?.[0]?.content?.parts?.map((p: { text?: string }) => p.text || "").join("");
-    if (!text) throw new Error("Empty AI response");
-    return parseAiItems(text);
-  } finally {
-    clearTimeout(timer);
+  const deadline = Date.now() + timeoutMs;
+  let lastError = "no model tried";
+  for (const model of modelList()) {
+    const left = deadline - Date.now();
+    if (left < 1500) break;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), left);
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+        signal: ctrl.signal,
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: SYSTEM }] },
+          contents: [{ role: "user", parts: [{ text: `Client request:\n"""\n${maskedText}\n"""` }] }],
+          generationConfig: { temperature: 0, responseMimeType: "application/json", responseSchema: SCHEMA },
+        }),
+      });
+      if (!res.ok) {
+        let detail = "";
+        try { const j = await res.json(); detail = String(j?.error?.status || j?.error?.message || "").slice(0, 80); } catch { /* ignore */ }
+        lastError = `${model}: HTTP ${res.status}${detail ? " " + detail : ""}`;
+        // Key problems will not be fixed by another model: stop here.
+        if (res.status === 401 || res.status === 403) throw new Error(lastError);
+        continue; // 404 (model not available), 400, 429, 5xx: try the next model
+      }
+      const data = await res.json();
+      const text: string | undefined = data?.candidates?.[0]?.content?.parts?.map((p: { text?: string }) => p.text || "").join("");
+      if (!text) { lastError = `${model}: empty response`; continue; }
+      return parseAiItems(text);
+    } catch (e) {
+      if (e instanceof Error && /HTTP 40[13]/.test(e.message)) throw e;
+      lastError = `${model}: ${e instanceof Error ? (e.name === "AbortError" ? "timeout" : e.message) : "error"}`;
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  throw new Error(lastError);
 }
 
 /** Parse and sanity-check AI JSON. Unknown fields or statuses are dropped. */

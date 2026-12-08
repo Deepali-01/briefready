@@ -58,7 +58,8 @@ export async function analyze(request: string, aiFn?: AiFn): Promise<AnalysisRes
       }
     } catch (e) {
       mode = "rules-only";
-      notice = "The AI step was unavailable, so this review used the built-in rules only. Results may be less complete.";
+      const why = e instanceof Error ? e.message.replace(/AIza[\w-]+|AQ\.[\w.-]+/g, "[key]") : "unknown error";
+      notice = `The AI step was unavailable (${why}), so this review used the built-in rules only. Results may be less complete.`;
     }
   } else {
     notice = "Running in rules-only mode (no AI key configured).";
